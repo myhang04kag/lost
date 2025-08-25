@@ -759,6 +759,270 @@ function get_model_years_cached($model_id, $model_name, $headers, $account, $typ
     return $years;
 }
 
+// Функция для пакетного получения информации о предложениях через v3/offers API
+function fetch_offers_batch($offer_ids, $headers, $account = 'account1') {
+    global $debug_mode;
+    
+    if (empty($offer_ids)) {
+        return [];
+    }
+    
+    // API позволяет максимум 10 offer_ids за запрос
+    $batch_size = 10;
+    $all_offers = [];
+    
+    $batches = array_chunk($offer_ids, $batch_size);
+    
+    foreach ($batches as $batch) {
+        $query_params = [];
+        foreach ($batch as $offer_id) {
+            $query_params[] = 'offer_ids[]=' . urlencode($offer_id);
+        }
+        
+        $url = 'https://whls.euroauto.ru/api/v3/offers?' . implode('&', $query_params);
+        
+        if ($debug_mode) {
+            comment("fetch_offers_batch: Запрос к API для " . count($batch) . " предложений");
+        }
+        
+        $response = safe_get_page($url, null, $headers, [], 8, $account);
+        $data = json_decode($response, true);
+        
+        if (isset($data['data']['offers']) && is_array($data['data']['offers'])) {
+            foreach ($data['data']['offers'] as $offer) {
+                $all_offers[] = $offer;
+            }
+        }
+        
+        // Небольшая задержка между пакетными запросами
+        if (count($batches) > 1) {
+            usleep(100000); // 100ms
+        }
+    }
+    
+    if ($debug_mode) {
+        comment("fetch_offers_batch: Получено " . count($all_offers) . " предложений из " . count($offer_ids) . " запрошенных");
+    }
+    
+    return $all_offers;
+}
+
+// Функция для кэширования информации о предложениях
+function get_offers_cached($offer_ids, $headers, $account = 'account1') {
+    global $redis, $debug_mode;
+    
+    if (empty($offer_ids)) {
+        return [];
+    }
+    
+    $cached_offers = [];
+    $missing_offer_ids = [];
+    
+    // Проверяем кэш для каждого offer_id
+    if ($redis) {
+        foreach ($offer_ids as $offer_id) {
+            $cache_key = "offer:$offer_id";
+            $cached_data = $redis->get($cache_key);
+            
+            if ($cached_data !== false) {
+                $cached_offers[$offer_id] = json_decode($cached_data, true);
+                if ($debug_mode) {
+                    comment("get_offers_cached: Предложение $offer_id получено из кэша");
+                }
+            } else {
+                $missing_offer_ids[] = $offer_id;
+            }
+        }
+    } else {
+        $missing_offer_ids = $offer_ids;
+    }
+    
+    // Получаем недостающие предложения через API
+    if (!empty($missing_offer_ids)) {
+        $fresh_offers = fetch_offers_batch($missing_offer_ids, $headers, $account);
+        
+        foreach ($fresh_offers as $offer) {
+            $offer_id = $offer['id'] ?? null;
+            if ($offer_id) {
+                $cached_offers[$offer_id] = $offer;
+                
+                // Сохраняем в кэш на 1 час
+                if ($redis) {
+                    $cache_key = "offer:$offer_id";
+                    $redis->setEx($cache_key, 3600, json_encode($offer));
+                    if ($debug_mode) {
+                        comment("get_offers_cached: Предложение $offer_id сохранено в кэш");
+                    }
+                }
+            }
+        }
+    }
+    
+    return $cached_offers;
+}
+
+// Функция для кэширования данных о продуктах
+function get_product_cached($product_id, $headers, $account = 'account1') {
+    global $redis, $debug_mode;
+    
+    $cache_key = "product:$product_id";
+    
+    // Проверяем кэш
+    if ($redis && ($cached_data = $redis->get($cache_key)) !== false) {
+        if ($debug_mode) {
+            comment("get_product_cached: Продукт $product_id получен из кэша");
+        }
+        return json_decode($cached_data, true);
+    }
+    
+    // Получаем данные через API
+    $url = "https://whls.euroauto.ru/api/products/$product_id";
+    $response = safe_get_page($url, null, $headers, [], 8, $account);
+    
+    if ($response) {
+        $data = json_decode($response, true);
+        
+        // Сохраняем в кэш на 6 часов
+        if ($redis && $data) {
+            $redis->setEx($cache_key, 21600, $response);
+            if ($debug_mode) {
+                comment("get_product_cached: Продукт $product_id сохранен в кэш");
+            }
+        }
+        
+        return $data;
+    }
+    
+    return null;
+}
+
+// Функция для пакетного кэширования продуктов
+function cache_products_batch($product_ids, $headers, $account = 'account1') {
+    global $redis, $debug_mode;
+    
+    if (empty($product_ids)) {
+        return [];
+    }
+    
+    $cached_products = [];
+    $missing_product_ids = [];
+    
+    // Проверяем кэш для каждого product_id
+    if ($redis) {
+        foreach ($product_ids as $product_id) {
+            $cache_key = "product:$product_id";
+            $cached_data = $redis->get($cache_key);
+            
+            if ($cached_data !== false) {
+                $cached_products[$product_id] = json_decode($cached_data, true);
+                if ($debug_mode) {
+                    comment("cache_products_batch: Продукт $product_id получен из кэша");
+                }
+            } else {
+                $missing_product_ids[] = $product_id;
+            }
+        }
+    } else {
+        $missing_product_ids = $product_ids;
+    }
+    
+    // Получаем недостающие продукты через параллельные запросы
+    if (!empty($missing_product_ids)) {
+        $product_urls = [];
+        foreach ($missing_product_ids as $product_id) {
+            $product_urls[] = "https://whls.euroauto.ru/api/products/$product_id";
+        }
+        
+        $responses = fetch_products_parallel($product_urls, $headers, 1000, $account);
+        
+        foreach ($missing_product_ids as $index => $product_id) {
+            if (isset($responses[$index]) && $responses[$index]['http_code'] == 200) {
+                $data = json_decode($responses[$index]['response'], true);
+                $cached_products[$product_id] = $data;
+                
+                // Сохраняем в кэш на 6 часов
+                if ($redis && $data) {
+                    $cache_key = "product:$product_id";
+                    $redis->setEx($cache_key, 21600, $responses[$index]['response']);
+                    if ($debug_mode) {
+                        comment("cache_products_batch: Продукт $product_id сохранен в кэш");
+                    }
+                }
+            }
+        }
+    }
+    
+    return $cached_products;
+}
+
+// Функция для отображения статистики кэширования
+function display_cache_stats() {
+    global $redis, $debug_mode;
+    
+    if (!$redis || !$debug_mode) {
+        return;
+    }
+    
+    try {
+        $product_keys = $redis->keys('product:*');
+        $offer_keys = $redis->keys('offer:*');
+        $token_keys = $redis->keys('api_token:*');
+        
+        $stats = [
+            'products_cached' => count($product_keys),
+            'offers_cached' => count($offer_keys), 
+            'tokens_cached' => count($token_keys)
+        ];
+        
+        comment("=== СТАТИСТИКА КЭШИРОВАНИЯ ===");
+        comment("Продукты в кэше: " . $stats['products_cached']);
+        comment("Предложения в кэше: " . $stats['offers_cached']);
+        comment("Токены в кэше: " . $stats['tokens_cached']);
+        comment("===============================");
+        
+    } catch (Exception $e) {
+        comment("Ошибка получения статистики кэша: " . $e->getMessage());
+    }
+}
+
+// Функция для очистки устаревшего кэша
+function cleanup_expired_cache() {
+    global $redis, $debug_mode;
+    
+    if (!$redis) {
+        return;
+    }
+    
+    try {
+        // Получаем все ключи и проверяем их TTL
+        $all_keys = $redis->keys('*');
+        $expired_count = 0;
+        
+        foreach ($all_keys as $key) {
+            $ttl = $redis->ttl($key);
+            if ($ttl === -1) { // Ключ без TTL
+                // Устанавливаем TTL для старых ключей
+                if (strpos($key, 'product:') === 0) {
+                    $redis->expire($key, 21600); // 6 часов для продуктов
+                } elseif (strpos($key, 'offer:') === 0) {
+                    $redis->expire($key, 3600); // 1 час для предложений
+                } elseif (strpos($key, 'api_token:') === 0) {
+                    $redis->expire($key, 3600); // 1 час для токенов
+                }
+            }
+        }
+        
+        if ($debug_mode) {
+            comment("cleanup_expired_cache: Обработано " . count($all_keys) . " ключей кэша");
+        }
+        
+    } catch (Exception $e) {
+        if ($debug_mode) {
+            comment("cleanup_expired_cache: Ошибка - " . $e->getMessage());
+        }
+    }
+}
+
 // Получение токена Euroauto с кэшированием
 function get_token_cached($account) {
     global $redis, $credentials, $debug_mode;

@@ -84,6 +84,10 @@ function calculate_markup($price_opt) {
 log_comment('START ' . date('Y-m-d H:i:s'));
 file_put_contents(dirname(__FILE__) . '/tmp/time' . $location . '.txt', time());
 
+// Очистка устаревшего кэша и отображение статистики
+cleanup_expired_cache();
+display_cache_stats();
+
 connect_to_db();
 
 if (getenv('RUN_MIGRATION')) {
@@ -286,10 +290,30 @@ foreach ($conf['manufacturers']['data']['manufacturers'] as $man_i => $manufactu
                             unset($cat['our']['ids'][0]);
                             $p = safe_get_page('https://whls.euroauto.ru/api/offers/vehicles/models/' . $model['id'] . '/' . $type . '?category_id=' . $cat['id'] . '&limit=101', null, $headers, [], 8, $account);
                             $cat['products'] = json_decode($p, true);
+                            // Собираем offer_ids для пакетных запросов
+                            $offer_ids_for_batch = [];
                             if (isset($cat['products']['data']['offers'])) {
                                 foreach ($cat['products']['data']['offers'] as $c) {
                                     if (!isset($cat['prices'][$c['product_id']]['price']) || $cat['prices'][$c['product_id']]['price'] > $c['price']) {
                                         $cat['prices'][$c['product_id']] = $c;
+                                    }
+                                    // Добавляем offer_id для пакетного запроса (если есть поле id)
+                                    if (isset($c['id'])) {
+                                        $offer_ids_for_batch[] = $c['id'];
+                                    }
+                                }
+                            }
+                            
+                            // Получаем дополнительную информацию о предложениях пакетно
+                            $detailed_offers = [];
+                            if (!empty($offer_ids_for_batch)) {
+                                log_comment("Получение детальной информации для " . count($offer_ids_for_batch) . " предложений пакетным запросом");
+                                $detailed_offers_data = get_offers_cached($offer_ids_for_batch, $headers, $account);
+                                
+                                // Индексируем по product_id для быстрого поиска
+                                foreach ($detailed_offers_data as $offer) {
+                                    if (isset($offer['product_id'])) {
+                                        $detailed_offers[$offer['product_id']] = $offer;
                                     }
                                 }
                             }
@@ -298,17 +322,29 @@ foreach ($conf['manufacturers']['data']['manufacturers'] as $man_i => $manufactu
                                 $product_urls = [];
                                 $product_data = [];
                                 $processed_external_ids = [];
+                                $product_ids_to_fetch = [];
                                 foreach ($cat['products']['data']['products'] as $sid => $res) {
                                     if ($ipc < $test_forcat && $iii < $testcount) {
-                                        $product_urls[] = 'https://whls.euroauto.ru/api/products/' . $sid;
+                                        $product_ids_to_fetch[] = $sid;
                                         $product_data[$sid] = $res;
                                         $ipc++;
                                     }
                                 }
-                                $product_responses = fetch_products_parallel($product_urls, $headers, $rate_limit, $account);
+                                
+                                // Используем кэшированное получение продуктов
+                                log_comment("Получение данных о " . count($product_ids_to_fetch) . " продуктах с кэшированием");
+                                $cached_products = cache_products_batch($product_ids_to_fetch, $headers, $account);
+                                
                                 foreach ($cat['products']['data']['products'] as $sid => $res) {
                                     if ($iii >= $testcount) break;
                                     $external_id = $sid;
+                                    
+                                    // Проверяем, есть ли кэшированные данные для этого продукта
+                                    if (!isset($cached_products[$sid])) {
+                                        log_comment("Товар $external_id пропущен: не найдены кэшированные данные");
+                                        continue;
+                                    }
+                                    
                                     $existing_product_id = checkProductExists($external_id, $redis, $dbcnx);
                                     if ($existing_product_id) {
                                         if ($updateall) {
@@ -329,13 +365,18 @@ foreach ($conf['manufacturers']['data']['manufacturers'] as $man_i => $manufactu
                                         log_comment("Товар $external_id пропущен: отсутствует артикул");
                                         continue;
                                     }
-                                    $response = $product_responses[array_search('https://whls.euroauto.ru/api/products/' . $sid, $product_urls)];
-                                    if ($response['http_code'] != 200) {
-                                        log_comment("Товар $external_id пропущен: HTTP код {$response['http_code']}");
-                                        continue;
+                                    
+                                    // Используем кэшированные данные продукта
+                                    $res['data'] = $cached_products[$sid];
+                                    
+                                    // Используем кэшированные данные о предложениях, если доступны
+                                    if (isset($detailed_offers[$sid])) {
+                                        $res['prices'] = $detailed_offers[$sid];
+                                        log_comment("Товар $external_id: используются кэшированные данные о предложении");
+                                    } else {
+                                        $res['prices'] = $cat['prices'][$sid] ?? [];
                                     }
-                                    $res['data'] = json_decode($response['response'], true);
-                                    $res['prices'] = $cat['prices'][$sid] ?? [];
+                                    
                                     $res['price_opt'] = $res['prices']['price'] ?? 0;
                                     if ($res['price_opt'] < $min_price_opt_threshold) {
                                         log_comment("Товар $external_id пропущен: цена {$res['price_opt']} < $min_price_opt_threshold");
@@ -386,10 +427,11 @@ foreach ($conf['manufacturers']['data']['manufacturers'] as $man_i => $manufactu
                                         $contained_in = json_decode($res['bundle']['contained_in'], true);
                                         $bundle_id = key($contained_in);
                                         if ($bundle_id) {
-                                            $bundle_response = safe_get_page("https://whls.euroauto.ru/api/products/$bundle_id", null, $headers, [], 8, $account);
-                                            $bundle_data = json_decode($bundle_response, true);
-                                            if (isset($bundle_data['data']['product']['media']['images'])) {
+                                            // Используем кэшированное получение данных о комплекте
+                                            $bundle_data = get_product_cached($bundle_id, $headers, $account);
+                                            if ($bundle_data && isset($bundle_data['data']['product']['media']['images'])) {
                                                 $res['images'] = array_map(function ($t) { return $t['url']; }, $bundle_data['data']['product']['media']['images']);
+                                                log_comment("Товар $external_id: изображения получены из кэшированных данных комплекта $bundle_id");
                                             }
                                         }
                                     }
@@ -744,6 +786,8 @@ function processBatches($dbcnx, &$batches, $processed_external_ids = [], &$image
     }
 }
 
+// Отображение финальной статистики кэширования
+display_cache_stats();
 log_comment("Скрипт завершился, ничего не запущено");
 
 ?>
